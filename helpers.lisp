@@ -154,4 +154,9 @@
 
 (defmacro ~ (regex field)
   "Short-hand for CL-PPCRE:SCAN. Implemented as a macro so constant REGEXes only get compiled once."
-  `(cl-ppcre:scan ,regex ,field))
+  ;; Said outright, rather than left to CL-PPCRE's compiler macro: a filter
+  ;; is no longer compiled, and an image delivered without the compiler may
+  ;; not have compiler macros either.
+  (if (stringp regex)
+      `(cl-ppcre:scan (load-time-value (cl-ppcre:create-scanner ,regex)) ,field)
+      `(cl-ppcre:scan ,regex ,field)))

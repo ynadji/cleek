@@ -16,7 +16,192 @@
 (defvar *common-filters-and-mutators* nil)
 (defun init-common-filters-and-mutators ()
   (when (probe-file *common-filters-and-mutators-path*)
-    (load *common-filters-and-mutators-path* :verbose nil)))
+    ;; SBCL's LOAD of a source file compiles each form unless told to
+    ;; interpret it.
+    (let (#+sbcl (sb-ext:*evaluator-mode* :interpret))
+      (load *common-filters-and-mutators-path* :verbose nil))))
+
+;;; Filters and mutators arrive as Lisp forms at run time.  They used to be
+;;; handed to COMPILE.  Here they become closures instead: each form turns
+;;; into a function of the log that calls the functions made for its
+;;; subforms.  That covers what filters are overwhelmingly made of (column
+;;; references, function calls, AND, OR, IF, SETF of a column), and anything
+;;; else goes to the evaluator, which is slow but complete.  Nothing here
+;;; needs the compiler to be in the image.
+
+(defun interpret (lambda-form)
+  "A function for LAMBDA-FORM made by the evaluator, never the compiler."
+  #+sbcl (let ((sb-ext:*evaluator-mode* :interpret))
+           (eval lambda-form))
+  #-sbcl (eval lambda-form))
+
+(defun sequence-closure (forms)
+  "A function of the log that evaluates FORMS in order, as PROGN would."
+  (let ((closures (mapcar #'closure-for forms)))
+    (case (length closures)
+      (0 (lambda (log) (declare (ignore log)) nil))
+      (1 (first closures))
+      (t (lambda (log)
+           (let (value)
+             (dolist (closure closures value)
+               (setf value (funcall (the function closure) log)))))))))
+
+(defun call-closure (operator arguments)
+  "A function of the log that calls the function named OPERATOR on ARGUMENTS."
+  (if (and (eq operator 'get-value)
+           (eq (first arguments) 'log)
+           (keywordp (second arguments))
+           (member (third arguments) '(t nil))
+           (null (cdddr arguments)))
+      ;; A column reference: by far the most common form, so it gets a direct
+      ;; call rather than one through the symbol.
+      (let ((field (second arguments))
+            (fully-parsed? (third arguments)))
+        (lambda (log) (get-value log field fully-parsed?)))
+      ;; The function is looked up when called, not now: a mutator may define
+      ;; the function it goes on to use.
+      (let ((arguments (mapcar #'closure-for arguments)))
+        (macrolet ((arg (n) `(funcall (the function (nth ,n arguments)) log)))
+          (case (length arguments)
+            (0 (lambda (log) (declare (ignore log)) (funcall operator)))
+            (1 (let ((a (first arguments)))
+                 (declare (function a))
+                 (lambda (log) (funcall operator (funcall a log)))))
+            (2 (let ((a (first arguments)) (b (second arguments)))
+                 (declare (function a b))
+                 (lambda (log) (funcall operator (funcall a log) (funcall b log)))))
+            (3 (let ((a (first arguments)) (b (second arguments)) (c (third arguments)))
+                 (declare (function a b c))
+                 (lambda (log)
+                   (funcall operator (funcall a log) (funcall b log) (funcall c log)))))
+            (t (lambda (log)
+                 (apply operator (loop for n below (length arguments)
+                                       collect (arg n))))))))))
+
+(defun setf-closure (place value)
+  "A function of the log that stores the value of the form VALUE in PLACE."
+  (let ((value-closure (closure-for value)))
+    (declare (function value-closure))
+    (cond ((and (consp place)
+                (eq (first place) 'get-value)
+                (eq (second place) 'log)
+                (keywordp (third place))
+                (member (fourth place) '(t nil))
+                (null (cddddr place)))
+           (let ((field (third place))
+                 (fully-parsed? (fourth place)))
+             (lambda (log)
+               (setf (get-value log field fully-parsed?) (funcall value-closure log)))))
+          (t
+           ;; SETF of anything else expands into forms with bindings.
+           (interpret `(lambda (log) (declare (ignorable log)) (setf ,place ,value)))))))
+
+(defun closure-for (form)
+  "A function of one argument, the log, that returns what FORM evaluates to
+with LOG bound to that argument.  LOG is the only variable FORM may use
+freely; a form that binds its own is evaluated whole."
+  (flet ((interpreted ()
+           (interpret `(lambda (log) (declare (ignorable log)) ,form)))
+         (constant (value)
+           (lambda (log) (declare (ignore log)) value)))
+    (cond ((eq form 'log) #'identity)
+          ((or (keywordp form) (member form '(t nil))) (constant form))
+          ((symbolp form)
+           (multiple-value-bind (expansion expanded?) (macroexpand-1 form)
+             (if expanded?
+                 (closure-for expansion)
+                 ;; A global variable, read each time.
+                 (lambda (log) (declare (ignore log)) (symbol-value form)))))
+          ((atom form) (constant form))
+          ((not (symbolp (first form))) (interpreted))
+          (t
+           (destructuring-bind (operator &rest arguments) form
+             (case operator
+               (quote (constant (first arguments)))
+               (function
+                (let ((name (first arguments)))
+                  (if (or (symbolp name)
+                          (and (consp name) (eq (first name) 'setf)))
+                      (lambda (log) (declare (ignore log)) (fdefinition name))
+                      (interpreted))))
+               (load-time-value
+                (constant (funcall (the function (closure-for (first arguments))) nil)))
+               (the (closure-for (second arguments)))
+               (progn (sequence-closure arguments))
+               (if
+                (destructuring-bind (test then &optional else) arguments
+                  (let ((test (closure-for test))
+                        (then (closure-for then))
+                        (else (closure-for else)))
+                    (declare (function test then else))
+                    (lambda (log)
+                      (if (funcall test log) (funcall then log) (funcall else log))))))
+               (and
+                (let ((tests (mapcar #'closure-for arguments)))
+                  (lambda (log)
+                    (let ((value t))
+                      (dolist (test tests value)
+                        (unless (setf value (funcall (the function test) log))
+                          (return nil)))))))
+               (or
+                (let ((tests (mapcar #'closure-for arguments)))
+                  (lambda (log)
+                    (dolist (test tests nil)
+                      (let ((value (funcall (the function test) log)))
+                        (when value (return value)))))))
+               ((when unless)
+                (let ((test (closure-for (first arguments)))
+                      (body (sequence-closure (rest arguments)))
+                      (wanted (eq operator 'when)))
+                  (declare (function test body))
+                  (lambda (log)
+                    (when (eq wanted (and (funcall test log) t))
+                      (funcall body log)))))
+               (cond
+                 (let ((clauses (loop for (test . body) in arguments
+                                      collect (cons (closure-for test)
+                                                    (and body (sequence-closure body))))))
+                   (lambda (log)
+                     (loop for (test . body) in clauses
+                           for value = (funcall (the function test) log)
+                           when value
+                             return (if body (funcall (the function body) log) value)))))
+               (setf
+                (let ((setters (loop for (place value) on arguments by #'cddr
+                                     collect (setf-closure place value))))
+                  (lambda (log)
+                    (let (value)
+                      (dolist (setter setters value)
+                        (setf value (funcall (the function setter) log)))))))
+               (t
+                (cond ((special-operator-p operator) (interpreted))
+                      ((macro-function operator) (closure-for (macroexpand-1 form)))
+                      (t
+                       ;; A compiler macro is how a library does work once
+                       ;; instead of per call (CL-PPCRE:SCAN builds its
+                       ;; scanner that way), so it gets its chance, as long
+                       ;; as what it returns is still a plain call.
+                       (let* ((expander (compiler-macro-function operator))
+                              (expansion (if expander
+                                             (funcall *macroexpand-hook* expander form nil)
+                                             form)))
+                         (if (and (not (eq expansion form))
+                                  (consp expansion)
+                                  (symbolp (first expansion))
+                                  (not (special-operator-p (first expansion)))
+                                  (not (macro-function (first expansion))))
+                             (closure-for expansion)
+                             (call-closure operator arguments))))))))))))
+
+(defun with-line-restarts (function)
+  "FUNCTION, a function of the log, with restarts to drop or keep the line it
+fails on."
+  (declare (function function))
+  (lambda (log)
+    (restart-case (funcall function log)
+      (drop-line () :report (lambda (stream)
+                              (format stream "DROP-LINE: \"~a\"" (zeek-line log))) nil)
+      (keep-line () t))))
 
 (defun foo (log)
   ;; # assembly generated
@@ -34,14 +219,7 @@
 (defun ensure-fully-parsed-non-nil-func (full-columns)
   (when full-columns
     (let ((filters (cons 'and (mapcar (lambda (c) `(get-value log ,(or-nickname c) t)) full-columns))))
-      (values (compile nil `(lambda (log) (declare (optimize (speed 3) (debug 0) (space 0) (compilation-speed 0))
-                                                       (ignorable log)
-                                                       (type zeek log))
-                              ;; duplication of filter RESTART-CASE is a bit annoying.
-                              (restart-case ,filters
-                                (drop-line () :report (lambda (stream)
-                                                        (format stream "DROP-LINE: \"~a\"" (zeek-line log))) nil)
-                                (keep-line () t))))
+      (values (with-line-restarts (closure-for filters))
               filters))))
 
 (defun cat-logs-string (output-file output-format mutator-expr filter-expr &rest input-files)
@@ -184,13 +362,7 @@
         (let ((raw-filters (with-input-from-string (in s)
                              (read in nil))))
           (multiple-value-bind (filters columns full-columns) (expand-columns raw-filters)
-            (values (compile nil `(lambda (log) (declare (optimize (speed 3) (debug 0) (space 0) (compilation-speed 0))
-                                                         (ignorable log)
-                                                         (type zeek log))
-                                    (restart-case ,(macroexpand-1 filters)
-                                      (drop-line () :report (lambda (stream)
-                                                              (format stream "DROP-LINE: \"~a\"" (zeek-line log))) nil)
-                                      (keep-line () t))))
+            (values (with-line-restarts (closure-for filters))
                     columns
                     full-columns
                     filters)))
@@ -234,10 +406,7 @@ Primarily used anonymize IPs and hash fields with ANONIP and HASH."
           (let* ((raw-mutators (with-input-from-string (in s)
                                  (read-all-progn in))))
             (multiple-value-bind (mutators columns full-columns) (expand-columns (update-setters raw-mutators))
-              (values (compile nil `(lambda (log) (declare (optimize (speed 3) (debug 0) (space 0) (compilation-speed 0))
-                                                           (ignorable log)
-                                                           (type zeek log))
-                                     ,(macroexpand-1 mutators)))
+              (values (closure-for mutators)
                       columns
                       full-columns
                       mutators))))

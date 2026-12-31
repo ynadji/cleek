@@ -10,11 +10,16 @@
 
 (set-default-character-element-type 'character)
 
+;;; The cleek this file sits in, whichever checkout ASDF would find by itself.
+(push (make-pathname :name nil :type nil :version nil :defaults *load-truename*)
+      asdf:*central-registry*)
+
 (asdf:load-system :cleek)
 
 ;;; Level 5 is the most aggressive delivery LispWorks offers.  cleek reads,
-;;; compiles and loads Lisp at run time (-x, -m and the common filters file),
-;;; so most of what level 5 would strip has to be named and kept below.
+;;; evaluates and loads Lisp at run time (-x, -m and the common filters
+;;; file), so most of what level 5 would strip has to be named and kept below.
+;;; It no longer compiles any, so the compiler is left to go.
 ;;;
 ;;; CLEEK_DELIVERY_LEVEL=0..5 overrides the level.
 ;;; CLEEK_KEEP_DEBUGGER=0 drops the TTY debugger, which saves a further ~5.6MB
@@ -33,35 +38,13 @@
   '("STR" "CL-PPCRE" "NETADDR" "LOCAL-TIME" "ALEXANDRIA" "COM.INUOE.JZON"
     "CL-DNS" "CL-TLD" "SPLIT-SEQUENCE"))
 
-;;; Once the treeshaker has run, the compiler misreads what is left of each
-;;; function's argument information and warns that correct calls to functions
-;;; with optional arguments have the wrong argument count.  With the debugger
-;;; kept those warnings are printed to stdout, into the log being written.
-(defun main-without-argument-count-warnings ()
-  (handler-bind ((warning
-                   (lambda (c)
-                     (when (and (typep c 'simple-condition)
-                                (stringp (simple-condition-format-control c))
-                                (search "wrong number of arguments"
-                                        (simple-condition-format-control c)))
-                       (muffle-warning c)))))
-    (cleek:main)))
-
-(compile 'main-without-argument-count-warnings)
-
 (apply #'deliver
-       ;; The treeshaker first runs at level 2.
-       (if (>= *cleek-delivery-level* 2)
-           'main-without-argument-count-warnings
-           #'cleek:main)
+       #'cleek:main
        "bin/cleek.lw"
        *cleek-delivery-level*
        :editor-style :emacs
-       ;; From level 1, COMPILE is replaced by the interpreter unless this is
-       ;; NIL: filters still work, but run 3-4x slower.
-       :redefine-compiler-p nil
        ;; The reader, evaluator, source loader and macroexpander that reading
-       ;; and compiling a filter, and loading the common filters file, need.
+       ;; a filter, and loading the common filters file, need.
        :keep-lisp-reader t
        :keep-eval t
        :keep-load-function :full
